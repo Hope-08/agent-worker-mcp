@@ -152,12 +152,12 @@ All tool inputs are validated strictly via Zod v4 `strictObject` and return both
 | `agent_doctor` | Inspect ZCode and WorkBuddy runtimes, config paths, ZCode Project index health, Desktop running state, and active workers (never exposes API keys/tokens). |
 | `agent_models` | Query available models and reasoning/effort levels for `provider: "zcode" \| "workbuddy"`. |
 
-### 2. ZCode Project Management
+### 2. Unified Project Management (ZCode & WorkBuddy)
 
 | Tool | Description |
 | --- | --- |
-| `agent_list_projects` | List local ZCode Projects registered in `tasks-index.sqlite` (`project_id`, `name`, `primary_root`, `roots`, `task_count`, `active_task_count`). Use this—not `agent_list_sessions`—to check whether a project exists. |
-| `agent_create_project` | Idempotently create or reuse a local ZCode Project for `workspace` (adopts unassigned local tasks under the same root). Refuses to create missing disk folders unless `create_directory: true`. |
+| `agent_list_projects` | Supports `provider: "zcode" \| "workbuddy" \| "all"` (default `"all"`): lists ZCode Projects from `tasks-index.sqlite` and WorkBuddy active workspace directories aggregated from session transcripts. |
+| `agent_create_project` | Supports `provider: "zcode" \| "workbuddy" \| "both"`: prepares local directories (`create_directory: true`, confirmed with user) and optionally runs `git init` (`init_git: true`, enabling `auto_worktree` & diff gates); registers in ZCode `tasks-index.sqlite` when `provider` is `"zcode"` or `"both"`. |
 
 ### 3. Task Execution & Lifecycle
 
@@ -186,7 +186,7 @@ All tool inputs are validated strictly via Zod v4 `strictObject` and return both
    - When `workspace` does not exist on disk, `agent_start` fails fast so typos never create stray folders; `agent_create_project` defaults `create_directory: false` and requires explicit confirmation (`create_directory: true`).
    - If a new ZCode Project is created while ZCode Desktop is running, responses include `desktop_restart_recommended: true` so the user knows to restart ZCode Desktop to refresh its sidebar.
 2. **Default `wait` CLI Wakeup**
-   - Run `agent-worker-mcp wait <task_id_or_session_id> --timeout 3600 [--heartbeat 60] [--quiet] [--no-notify]` in the background and end your turn until notified (`0` on completion/`waiting_input`, `124` on timeout without killing the worker, `2` if not found).
+   - Run `agent-worker-mcp wait <task_id_or_session_id> [--timeout 14400] [--idle-timeout 900] [--heartbeat 60] [--quiet] [--no-notify]` in the background and end your turn until notified (`0` on completion/`waiting_input`, `124` on `timeout`/`idle_timeout` with a `next_action` reminder and without killing the worker, `2` if not found; pass `--timeout 0` for unlimited wall-clock time).
 3. **Git Checkpoint & Diff Policy Gates**
    - Pre-task snapshots use an isolated temporary `GIT_INDEX_FILE` so pre-existing dirty edits are never attributed to the worker. Post-task diffs verify `allowed_paths` and `forbidden_paths` automatically.
 

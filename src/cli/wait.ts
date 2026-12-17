@@ -7,6 +7,8 @@ import { StateDb } from "../store/state-db.js";
 const execFileAsync = promisify(execFile);
 
 const ACTIVE_WAIT_STATES = new Set(["queued", "running_active", "running_inactive"]);
+const DEFAULT_TIMEOUT_SEC = 14400;
+const DEFAULT_IDLE_TIMEOUT_SEC = 900;
 const DEFAULT_IDLE_WARN_SEC = 300;
 
 export interface WaitCliArgs {
@@ -15,6 +17,7 @@ export interface WaitCliArgs {
   sessionId?: string;
   target?: string;
   timeoutSec: number;
+  idleTimeoutSec: number;
   intervalMs: number;
   heartbeatSec: number;
   quiet: boolean;
@@ -25,6 +28,7 @@ export interface WaitOutcome {
   exitCode: number;
   reason: string;
   waited_ms: number;
+  next_action?: string;
   snapshot: InspectSessionResult;
 }
 
@@ -41,8 +45,9 @@ Streams compact live progress & liveness heartbeats to stderr while keeping stdo
 Options:
   --task <task_id>        Target a managed task_id explicitly
   --session <session_id>  Target a session_id explicitly
-  --timeout <seconds>     Max seconds to wait (1..14400, default: 3600)
-  --interval <ms>         Local check interval ms (200..5000, default: 1000)
+  --timeout <seconds>       Max total seconds to wait (0 for unlimited, 1..86400, default: 14400)
+  --idle-timeout <seconds>  Exit if active task produces no updates for N seconds (0 to disable, 10..14400, default: 900)
+  --interval <ms>           Local check interval ms (200..5000, default: 1000)
   --heartbeat <seconds>   Liveness heartbeat interval when idle (0 to disable, 5..600, default: 60)
   --quiet, -q             Suppress live progress logs on stderr (final JSON still written to stdout)
   --notify, --toast       Enable OS desktop notification on completion/waiting_input (enabled by default)
@@ -60,7 +65,8 @@ export function parseWaitArgs(argv: string[]): WaitCliArgs {
   let taskId: string | undefined;
   let sessionId: string | undefined;
   let target: string | undefined;
-  let timeoutSec = 3600;
+  let timeoutSec = DEFAULT_TIMEOUT_SEC;
+  let idleTimeoutSec = DEFAULT_IDLE_TIMEOUT_SEC;
   let intervalMs = 1000;
   let heartbeatSec = 60;
   let quiet = false;
@@ -98,10 +104,18 @@ export function parseWaitArgs(argv: string[]): WaitCliArgs {
     }
     if (arg === "--timeout") {
       const val = Number(argv[++i]);
-      if (!Number.isFinite(val) || val < 1 || val > 14_400) {
-        throw new Error("--timeout must be a number between 1 and 14400 seconds");
+      if (!Number.isFinite(val) || val < 0 || val > 86_400) {
+        throw new Error("--timeout must be 0 (unlimited) or a number between 1 and 86400 seconds");
       }
       timeoutSec = val;
+      continue;
+    }
+    if (arg === "--idle-timeout") {
+      const val = Number(argv[++i]);
+      if (!Number.isFinite(val) || (val !== 0 && (val < 10 || val > 14_400))) {
+        throw new Error("--idle-timeout must be 0 (disabled) or a number between 10 and 14400 seconds");
+      }
+      idleTimeoutSec = val;
       continue;
     }
     if (arg === "--interval") {
@@ -133,7 +147,7 @@ export function parseWaitArgs(argv: string[]): WaitCliArgs {
     throw new Error("Target task_id or session_id is required. Run `agent-worker-mcp wait --help`.");
   }
 
-  return { help, taskId, sessionId, target, timeoutSec, intervalMs, heartbeatSec, quiet, notify };
+  return { help, taskId, sessionId, target, timeoutSec, idleTimeoutSec, intervalMs, heartbeatSec, quiet, notify };
 }
 
 async function inspectTarget(observer: AgentObserver, args: WaitCliArgs): Promise<InspectSessionResult> {
@@ -301,45 +315,91 @@ function createProgressTracker(
     },
 
     onFinish(outcome: WaitOutcome): void {
-      const actionTag = outcome.reason === "waiting_input" ? " [ACTION REQUIRED]" : "";
-      const detail = singleLine(outcome.snapshot.report?.summary ?? outcome.snapshot.diagnosis, 140);
+      const actionTag =
+        outcome.reason === "waiting_input" || outcome.exitCode === 124 ? " [ACTION REQUIRED]" : "";
+      const detail = singleLine(outcome.next_action ?? outcome.snapshot.report?.summary ?? outcome.snapshot.diagnosis, 160);
       emit(`[done]${actionTag} reason=${outcome.reason} exit=${outcome.exitCode} elapsed=${formatDurationCompact(outcome.waited_ms)}${detail ? ` | ${detail}` : ""}`);
     },
   };
 }
 
+function buildActivityKey(snap: InspectSessionResult): string {
+  const latestTool = snap.recent_tools[0];
+  const latestMsg = snap.recent_messages[0];
+  return [
+    snap.effective_state,
+    snap.session?.updated_at ?? "",
+    snap.task?.updated_at ?? "",
+    latestTool ? `${latestTool.tool}:${latestTool.status ?? ""}:${latestTool.updated_at ?? ""}` : "",
+    latestMsg?.message_id ?? "",
+  ].join("|");
+}
+
+function buildTimeoutNextAction(snap: InspectSessionResult, reason: "timeout" | "idle_timeout"): string {
+  const target = snap.task_id ?? snap.session_id ?? "target";
+  const prefix =
+    reason === "idle_timeout"
+      ? `Task "${target}" produced no new activity within idle-timeout while still in "${snap.effective_state}".`
+      : `Wait window elapsed while task "${target}" is still active ("${snap.effective_state}").`;
+  return `${prefix} Inspect status and, if you still intend to wait for completion, you MUST launch a new 'agent-worker-mcp wait ${target}' background command BEFORE ending your turn.`;
+}
+
 export async function waitForCompletion(
-  observer: AgentObserver,
+  observer: Pick<AgentObserver, "inspectSession">,
   args: WaitCliArgs,
   options: WaitExecutionOptions = {},
 ): Promise<WaitOutcome> {
   const start = Date.now();
-  const timeoutMs = args.timeoutSec * 1000;
-  const deadline = start + timeoutMs;
+  const deadline = args.timeoutSec > 0 ? start + args.timeoutSec * 1000 : null;
+  const idleTimeoutMs = args.idleTimeoutSec > 0 ? args.idleTimeoutSec * 1000 : null;
   const idleWarnSec = options.idleWarnSec ?? DEFAULT_IDLE_WARN_SEC;
   const logger = !args.quiet && options.onLog ? createProgressTracker(args, options.onLog, idleWarnSec, start) : null;
 
-  let snap = await inspectTarget(observer, args);
+  let snap = await inspectTarget(observer as AgentObserver, args);
   if (!snap.found) {
     return { exitCode: 2, reason: "not_found", waited_ms: Date.now() - start, snapshot: snap };
   }
 
   logger?.onInitial(snap);
+  let lastActivityKey = buildActivityKey(snap);
+  let lastActivityAt = start;
 
   while (ACTIVE_WAIT_STATES.has(snap.effective_state)) {
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) {
+    const now = Date.now();
+    const remainingTotal = deadline !== null ? deadline - now : Number.POSITIVE_INFINITY;
+    if (remainingTotal <= 0) {
       const timeoutOutcome: WaitOutcome = {
         exitCode: 124,
         reason: "timeout",
-        waited_ms: Date.now() - start,
+        waited_ms: now - start,
+        next_action: buildTimeoutNextAction(snap, "timeout"),
         snapshot: snap,
       };
       logger?.onFinish(timeoutOutcome);
       return timeoutOutcome;
     }
-    await new Promise((r) => setTimeout(r, Math.min(args.intervalMs, remaining)));
-    snap = await inspectTarget(observer, args);
+
+    const idleElapsedMs = now - lastActivityAt;
+    if (
+      idleTimeoutMs !== null &&
+      idleElapsedMs >= idleTimeoutMs &&
+      computeIdleSeconds(snap) * 1000 >= idleTimeoutMs
+    ) {
+      const idleOutcome: WaitOutcome = {
+        exitCode: 124,
+        reason: "idle_timeout",
+        waited_ms: now - start,
+        next_action: buildTimeoutNextAction(snap, "idle_timeout"),
+        snapshot: snap,
+      };
+      logger?.onFinish(idleOutcome);
+      return idleOutcome;
+    }
+
+    const remainingIdle = idleTimeoutMs !== null ? Math.max(10, idleTimeoutMs - idleElapsedMs) : Number.POSITIVE_INFINITY;
+    await new Promise((r) => setTimeout(r, Math.min(args.intervalMs, remainingTotal, remainingIdle)));
+
+    snap = await inspectTarget(observer as AgentObserver, args);
     if (!snap.found) {
       const missingOutcome: WaitOutcome = {
         exitCode: 2,
@@ -350,6 +410,13 @@ export async function waitForCompletion(
       logger?.onFinish(missingOutcome);
       return missingOutcome;
     }
+
+    const nextKey = buildActivityKey(snap);
+    if (nextKey !== lastActivityKey) {
+      lastActivityKey = nextKey;
+      lastActivityAt = Date.now();
+    }
+
     if (ACTIVE_WAIT_STATES.has(snap.effective_state)) {
       logger?.onTick(snap);
     }
@@ -444,6 +511,7 @@ export async function runWaitCli(argv: string[]): Promise<number> {
     ok: outcome.exitCode === 0,
     reason: outcome.reason,
     waited_ms: outcome.waited_ms,
+    ...(outcome.next_action ? { next_action: outcome.next_action } : {}),
     ...outcome.snapshot,
   };
   process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);

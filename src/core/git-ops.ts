@@ -30,6 +30,14 @@ export async function isGitRepository(dir: string): Promise<boolean> {
   }
 }
 
+export async function ensureGitRepository(dir: string): Promise<{ initialized: boolean }> {
+  if (await isGitRepository(dir)) {
+    return { initialized: false };
+  }
+  await runGit(dir, ["init"]);
+  return { initialized: true };
+}
+
 async function writeWorkingTreeSnapshot(dir: string): Promise<string | null> {
   const tempIndex = path.join(os.tmpdir(), `awm-idx-${randomUUID()}`);
   try {

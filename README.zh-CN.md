@@ -152,12 +152,12 @@ npm install -g github:Hope-08/agent-worker-mcp
 | `agent_doctor` | 联合检查本机 ZCode 与 WorkBuddy 运行时、配置目录、ZCode Project 索引状态、桌面客户端运行状态及活跃 Worker（绝不泄露任何 API Key / Token）。 |
 | `agent_models` | 传 `provider: "zcode" \| "workbuddy"` 查询可用模型与推理/Effort 等级（ZCode 实时探测 `app-server`；WorkBuddy 返回内置模型别名与支持级别）。 |
 
-### 2. ZCode 项目管理
+### 2. 双端项目管理（ZCode & WorkBuddy）
 
 | 工具名 | 说明 |
 | --- | --- |
-| `agent_list_projects` | 读取 ZCode Desktop `tasks-index.sqlite` 中的本地 Project 列表（含 `project_id`、`name`、`primary_root`、`roots`、`task_count`、`active_task_count`）。检查 ZCode 是否有该项目时应调用本工具，而非用 `agent_list_sessions` 代替。 |
-| `agent_create_project` | 幂等创建或复用指定 `workspace` 的 ZCode Project（默认认领同工作区 `project_id IS NULL` 的未归属历史任务）。目标目录不存在时默认拒绝创建，需向用户确认路径后传 `create_directory: true`。 |
+| `agent_list_projects` | 支持按 `provider: "zcode" \| "workbuddy" \| "all"`（默认 `"all"`）读取本地项目：ZCode 读取 `tasks-index.sqlite` 中的 `projects`，WorkBuddy 聚合扫描会话目录中的活跃工作区路径、会话数与最近活跃时间。 |
+| `agent_create_project` | 支持 `provider: "zcode" \| "workbuddy" \| "both"`：`workbuddy` 模式下不依赖 ZCode，直接校验/创建本地目录（`create_directory: true`）并支持 `init_git: true` 初始化 Git 仓库；`zcode` / `both` 模式同时幂等注册进 ZCode `tasks-index.sqlite`。 |
 
 ### 3. 任务派发与生命周期控制
 
@@ -188,9 +188,9 @@ npm install -g github:Hope-08/agent-worker-mcp
 2. **默认 `wait` CLI 零轮询完成唤醒**
    - 调用 `agent_start` 或 `agent_continue` 后，推荐在后台执行：
      ```bash
-     agent-worker-mcp wait <task_id_or_session_id> --timeout 3600 [--heartbeat 60] [--quiet] [--no-notify]
+     agent-worker-mcp wait <task_id_or_session_id> [--timeout 14400] [--idle-timeout 900] [--heartbeat 60] [--quiet] [--no-notify]
      ```
-   - `stderr` 实时打印进度与 60s 心跳；到达终态或 `waiting_input` 时，向 `stdout` 输出纯净 JSON 快照并弹出系统桌面提醒（退出码 `0`；等待超时退出码 `124` 而不杀死后台任务；未找到退出码 `2`）。
+   - 默认 4 小时总上限（`--timeout 0` 不限墙钟时长）+ 900 秒空闲卡死看门狗；`stderr` 实时打印进度与 60s 心跳；到达终态或 `waiting_input` 时，向 `stdout` 输出纯净 JSON 快照并弹出系统桌面提醒（退出码 `0`；总超时或空闲卡死退出码 `124` 且附带 `next_action` 重挂提示，不会杀死后台任务；未找到退出码 `2`）。
 3. **Git Checkpoint 与路径硬门禁**
    - 任务启动前捕获独立树快照，不污染用户 `.git/index`，也不会把任务前已存在的脏改动归咎于 Worker。
    - 任务结束后直接对比前后快照生成 `diff_summary`（`files_changed`、`diff_stat`、`policy_violations`、`passed_path_policy`），主控 Agent 可据此决定验收、继续修复或清理 worktree。

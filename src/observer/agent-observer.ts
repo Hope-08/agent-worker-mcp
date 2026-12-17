@@ -535,6 +535,62 @@ function findWorkBuddySessionById(sessionId: string): WorkBuddySessionFileInfo |
   return null;
 }
 
+export interface WorkBuddyProjectInfo {
+  provider: "workbuddy";
+  name: string;
+  root_path: string;
+  session_count: number;
+  sources: Array<"workbuddy_cli" | "workbuddy_desktop">;
+  last_active_at: string;
+}
+
+export function listWorkBuddyProjects(options: { workspace?: string } = {}): WorkBuddyProjectInfo[] {
+  const sessions = scanWorkBuddySessions(200);
+  const byNormRoot = new Map<
+    string,
+    {
+      root_path: string;
+      session_count: number;
+      sources: Set<"workbuddy_cli" | "workbuddy_desktop">;
+      last_active_ms: number;
+    }
+  >();
+
+  for (const s of sessions) {
+    if (!s.directory) continue;
+    const norm = normalizeFsPath(s.directory);
+    const existing = byNormRoot.get(norm);
+    if (existing) {
+      existing.session_count += 1;
+      existing.sources.add(s.source);
+      if (s.updated_at_ms > existing.last_active_ms) existing.last_active_ms = s.updated_at_ms;
+    } else {
+      byNormRoot.set(norm, {
+        root_path: path.resolve(s.directory),
+        session_count: 1,
+        sources: new Set([s.source]),
+        last_active_ms: s.updated_at_ms,
+      });
+    }
+  }
+
+  const filterNorm = options.workspace ? normalizeFsPath(options.workspace) : null;
+  const projects: WorkBuddyProjectInfo[] = [];
+  for (const [norm, entry] of byNormRoot) {
+    if (filterNorm && norm !== filterNorm) continue;
+    projects.push({
+      provider: "workbuddy",
+      name: path.basename(entry.root_path) || entry.root_path,
+      root_path: entry.root_path,
+      session_count: entry.session_count,
+      sources: [...entry.sources],
+      last_active_at: toIsoFromEpochMs(entry.last_active_ms),
+    });
+  }
+  projects.sort((a, b) => Date.parse(b.last_active_at) - Date.parse(a.last_active_at));
+  return projects;
+}
+
 function parseSessionMessagesModel(cliDb: DatabaseSync, sessionId: string): ParsedModelInfo {
   const rows = cliDb
     .prepare("SELECT data FROM message WHERE session_id = ? ORDER BY sequence DESC, time_updated DESC LIMIT 12")

@@ -11,6 +11,7 @@ import {
   captureGitCheckpoint,
   cleanupManagedWorktree,
   createManagedWorktree,
+  ensureGitRepository,
 } from "./core/git-ops.js";
 import { normalizeFsPath, resolveDataRoot } from "./core/paths.js";
 import {
@@ -20,7 +21,7 @@ import {
   killVerifiedProcessTree,
 } from "./core/process-identity.js";
 import { buildContinuePrompt, buildTaskPrompt } from "./core/task-prompt.js";
-import { AgentObserver } from "./observer/agent-observer.js";
+import { AgentObserver, listWorkBuddyProjects } from "./observer/agent-observer.js";
 import {
   discoverWorkBuddyRuntime,
   getWorkBuddyModelCatalog,
@@ -43,11 +44,11 @@ const SERVER_INSTRUCTIONS = [
   "agent-worker-mcp orchestrates local ZCode and WorkBuddy/CodeBuddy coding agents from one unified control plane with detached workers, auto_worktree isolation, Git checkpoint diff verification, and zero-polling wait wakeups.",
   "Built-in orchestration rules:",
   "1. Provider selection: Pass `provider: 'zcode' | 'workbuddy'` on `agent_start` (default 'zcode'). Call `agent_models` when unsure of available models or reasoning/effort levels for a provider.",
-  "2. Project-first lookup & auto-creation (ZCode): Use `agent_list_projects` (not `agent_list_sessions`) to check whether a ZCode Project exists. `agent_start` defaults to `ensure_project: true`, automatically reusing or creating the local ZCode Project for `workspace`.",
-  "3. Directory boundary: `agent_start` requires `workspace` to exist on disk so typos never create stray folders. If a project folder does not exist yet, confirm the path with the user first, then call `agent_create_project(workspace, create_directory: true)`.",
+  "2. Project lookup & creation: Use `agent_list_projects` (supports 'zcode', 'workbuddy', or 'all') to inspect existing projects. `agent_start` defaults to `ensure_project: true` for ZCode; WorkBuddy maps workspaces by directory automatically.",
+  "3. Directory boundary: `agent_start` requires `workspace` to exist on disk so typos never create stray folders. If a project folder does not exist yet, confirm the path with the user first, then call `agent_create_project(workspace, create_directory: true, init_git: true)` (specify `provider: 'workbuddy'` when ZCode is not used).",
   "4. Desktop UI refresh notice: Whenever `agent_create_project` or `agent_start` returns `project.status === 'created'` with `desktop_restart_recommended: true`, inform the user of the created project and mention restarting ZCode Desktop if it is open.",
   "5. Parallel isolation (`auto_worktree`): Only one active task may run per execution directory. For parallel tasks on one repo, pass `auto_worktree: true` (managed isolation) or distinct `worktree_path` values. Clean up managed worktrees after review via `agent_cleanup_worktree`.",
-  "6. Default waiting (`wait` notification, zero polling tokens): After `agent_start` or `agent_continue`, prefer launching `agent-worker-mcp wait <task_id> --timeout <sec>` in background and ending your turn until notified, instead of looping `agent_watch_session`.",
+  "6. Default waiting (`wait` notification, zero polling tokens): After `agent_start` or `agent_continue`, launch the returned `wait_command` (`agent-worker-mcp wait <task_id>`, which defaults to a 4h total cap + 900s idle watchdog) in background and end your turn until notified, instead of looping `agent_watch_session`. Do NOT pass a short `--timeout` when using host periodic notifications; if `wait` ever exits with `timeout`/`idle_timeout` while the task is still active, you MUST re-launch `wait_command` before ending your turn.",
   "7. Verification & safety: `agent_inspect_session` reports real Git `diff_summary` (`files_changed`, `policy_violations`, `passed_path_policy`). Always verify `diff_summary`, tests, and diffs independently before accepting work. For `waiting_input`, check `pending_interactions` and call `agent_reply` only within user authorization.",
 ].join("\n");
 
@@ -336,10 +337,14 @@ function createServer(): McpServer {
   server.registerTool(
     "agent_list_projects",
     {
-      title: "List ZCode Desktop Projects",
+      title: "List ZCode and WorkBuddy Projects",
       description:
-        "List registered local projects from ZCode Desktop's tasks-index.sqlite (with root paths and task counts). Use this—not agent_list_sessions—to check whether a ZCode project exists.",
+        "List local projects across ZCode Desktop (tasks-index.sqlite) and WorkBuddy/CodeBuddy (active workspace directories from session transcripts).",
       inputSchema: z.strictObject({
+        provider: z
+          .enum(["zcode", "workbuddy", "all"])
+          .default("all")
+          .describe("Target provider filter: 'zcode', 'workbuddy', or 'all' (default 'all')."),
         workspace: z.string().min(1).optional().describe("Optional workspace path filter."),
         include_deleted: z.boolean().default(false).describe("Include projects marked deleted in ZCode Desktop."),
       }),
@@ -348,22 +353,33 @@ function createServer(): McpServer {
     async (args) => {
       try {
         const paths = resolveZCodeDataPaths();
-        const [result, desktopRunning] = await Promise.all([
-          Promise.resolve(
-            listDesktopProjects(paths.tasksIndexPath, {
+        const includeZCode = args.provider === "zcode" || args.provider === "all";
+        const includeWorkBuddy = args.provider === "workbuddy" || args.provider === "all";
+
+        const zcodeResult = includeZCode
+          ? listDesktopProjects(paths.tasksIndexPath, {
               ...(args.workspace ? { workspace: args.workspace } : {}),
               include_deleted: args.include_deleted,
-            }),
-          ),
-          isZCodeDesktopRunning(),
-        ]);
+            })
+          : { schema_ready: false, projects: [] };
+        const wbProjects = includeWorkBuddy
+          ? listWorkBuddyProjects({ ...(args.workspace ? { workspace: args.workspace } : {}) })
+          : [];
+        const desktopRunning = includeZCode ? await isZCodeDesktopRunning() : false;
+
+        const combined = [
+          ...zcodeResult.projects.map((p) => ({ provider: "zcode" as const, ...p })),
+          ...wbProjects,
+        ];
+
         return okResult({
           ok: true,
+          provider: args.provider,
           tasks_index_exists: existsSync(paths.tasksIndexPath),
-          schema_ready: result.schema_ready,
+          schema_ready: zcodeResult.schema_ready,
           desktop_running: desktopRunning,
-          count: result.projects.length,
-          projects: result.projects,
+          count: combined.length,
+          projects: combined,
         });
       } catch (err) {
         return errResult("LIST_PROJECTS_FAILED", err instanceof Error ? err.message : String(err));
@@ -374,20 +390,28 @@ function createServer(): McpServer {
   server.registerTool(
     "agent_create_project",
     {
-      title: "Create or Reuse a ZCode Desktop Project",
+      title: "Create or Reuse a Local Project Workspace",
       description:
-        "Ensure a local ZCode Project exists in ZCode Desktop's tasks-index.sqlite for a workspace directory (idempotent). Refuses to create a missing disk folder unless create_directory=true.",
+        "Ensure a project workspace is ready for ZCode and/or WorkBuddy (optionally creating missing disk folders with create_directory=true and initializing Git with init_git=true). Registers in ZCode tasks-index.sqlite when provider is 'zcode' or 'both'.",
       inputSchema: z.strictObject({
+        provider: z
+          .enum(["zcode", "workbuddy", "both"])
+          .default("zcode")
+          .describe("Target provider: 'zcode' (default), 'workbuddy' (local folder + optional git init without requiring ZCode), or 'both'."),
         workspace: z.string().min(1).describe("Absolute path to the project root directory."),
         name: z.string().min(1).optional().describe("Optional display name for a newly created project."),
         create_directory: z
           .boolean()
           .default(false)
           .describe("When true, create the local workspace directory on disk if missing (confirm path with user first)."),
+        init_git: z
+          .boolean()
+          .default(false)
+          .describe("When true, run `git init` if the workspace is not yet a Git repository (enables auto_worktree & diff gates)."),
         adopt_orphan_tasks: z
           .boolean()
           .default(true)
-          .describe("Attach unassigned (project_id IS NULL) local tasks in the same workspace to this project."),
+          .describe("For ZCode: attach unassigned (project_id IS NULL) local tasks in the same workspace to this project."),
       }),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     },
@@ -408,6 +432,30 @@ function createServer(): McpServer {
           return errResult("INVALID_WORKSPACE", `Path exists but is not a directory: "${resolvedRoot}".`);
         }
 
+        let gitInitialized = false;
+        if (args.init_git) {
+          gitInitialized = (await ensureGitRepository(resolvedRoot)).initialized;
+        }
+
+        if (args.provider === "workbuddy") {
+          const projName = args.name?.trim() || path.basename(resolvedRoot) || resolvedRoot;
+          const status = directoryCreated ? "created" : "existing";
+          return okResult({
+            ok: true,
+            provider: "workbuddy",
+            created: directoryCreated,
+            status,
+            directory_created: directoryCreated,
+            git_initialized: gitInitialized,
+            project: {
+              provider: "workbuddy",
+              name: projName,
+              root_path: resolvedRoot,
+            },
+            note: `WorkBuddy uses directory-based workspaces; "${resolvedRoot}" is ready${gitInitialized ? " (git initialized)" : ""}.`,
+          });
+        }
+
         const paths = resolveZCodeDataPaths();
         const ensured = ensureDesktopProject(paths.tasksIndexPath, {
           workspaceRoot: resolvedRoot,
@@ -419,10 +467,12 @@ function createServer(): McpServer {
 
         return okResult({
           ok: true,
+          provider: args.provider,
           created: ensured.status === "created",
           status: ensured.status,
           directory_created: directoryCreated,
-          project: ensured,
+          git_initialized: gitInitialized,
+          project: { provider: "zcode", ...ensured },
           desktop_running: desktopRunning,
           desktop_restart_recommended: restartRecommended,
           note: buildProjectRefreshNote(ensured.status, ensured.name, ensured.root_path, desktopRunning),

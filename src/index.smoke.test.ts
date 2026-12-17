@@ -223,6 +223,37 @@ describe("Unified agent-worker-mcp stdio smoke check", () => {
       assert.ok(!listed.isError);
       assert.equal(listed.structuredContent?.count, 1);
 
+      // WorkBuddy project creation works independently (directory + git init, no ZCode DB required)
+      const wbProjDir = path.join(dataRoot, "WorkBuddyApp");
+      const wbCreated = (await rpc.request("tools/call", {
+        name: "agent_create_project",
+        arguments: { provider: "workbuddy", workspace: wbProjDir, create_directory: true, init_git: true },
+      })) as {
+        isError?: boolean;
+        structuredContent?: { created?: boolean; git_initialized?: boolean; directory_created?: boolean };
+      };
+      assert.ok(!wbCreated.isError);
+      assert.equal(wbCreated.structuredContent?.created, true);
+      assert.equal(wbCreated.structuredContent?.directory_created, true);
+      assert.equal(wbCreated.structuredContent?.git_initialized, true);
+      assert.equal(existsSync(path.join(wbProjDir, ".git")), true);
+
+      // Seed a WorkBuddy JSONL transcript and verify agent_list_projects(provider="workbuddy") discovers it
+      const wbProjTranscriptDir = path.join(wbConfigDir, "projects", "WorkBuddyApp");
+      mkdirSync(wbProjTranscriptDir, { recursive: true });
+      writeFileSync(
+        path.join(wbProjTranscriptDir, "sess-wb-1.jsonl"),
+        `${JSON.stringify({ type: "system", subtype: "init", cwd: wbProjDir, model: "deepseek-v4.1-flash" })}\n`,
+        "utf8",
+      );
+      const wbListed = (await rpc.request("tools/call", {
+        name: "agent_list_projects",
+        arguments: { provider: "workbuddy", workspace: wbProjDir },
+      })) as { isError?: boolean; structuredContent?: { count?: number; projects?: Array<{ name?: string }> } };
+      assert.ok(!wbListed.isError);
+      assert.equal(wbListed.structuredContent?.count, 1);
+      assert.equal(wbListed.structuredContent?.projects?.[0]?.name, "WorkBuddyApp");
+
       const sessions = (await rpc.request("tools/call", {
         name: "agent_list_sessions",
         arguments: { provider: "workbuddy", limit: 5, offset: 0 },
