@@ -1,0 +1,43 @@
+{
+  "name": "agent-worker-mcp",
+  "version": "0.1.0",
+  "description": "Unified MCP control plane to orchestrate local ZCode and WorkBuddy/CodeBuddy coding agents with detached workers, auto_worktree isolation, Git checkpoint diff gates, and zero-polling wait wakeups.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "bin": {
+    "agent-worker-mcp": "./dist/index.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "README.zh-CN.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "prepare": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run build && node --test dist/**/*.test.js",
+    "start": "node dist/index.js"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "agent-orchestration",
+    "zcode",
+    "workbuddy",
+    "codebuddy",
+    "worktree"
+  ],
+  "dependencies": {
+    "@modelcontextprotocol/server": "^2.4.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.7",
+    "typescript": "^7.0.2"
+  }
+}
